@@ -3,19 +3,19 @@
 
 #include <iostream>
 #include <vector>
+#include <cmath>
+#include <algorithm>
+#include <thread>
+#include <chrono>
+
 #include <opencv2/opencv.hpp>
-#include <opencv2/imgproc.hpp>
-#include <iostream>
- 
 #include <opencv2/core.hpp>
-#include <opencv2/imgproc.hpp> 
+#include <opencv2/imgproc.hpp>
 
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include <GLFW/glfw3.h>
-#include <thread>
-#include <chrono>
 
 #define BAUDRATE 9600
 #define contraste 20
@@ -23,8 +23,21 @@
 #define ruido 10
 #define Limiar 70
 #define tempoTela 1000
+#define DIST_MAX_AGRUPAMENTO 35.0 // Distância máxima (em px) para unir fragmentos do mesmo vidro sem puxar a esteira toda
+#define DENSIDADE_MINIMA 0.22     // Fração mínima de pixels brancos dentro da caixa
+#define FRAMES_DEBOUNCE_SAIDA 4   // Quadros consecutivos sem peça para confirmar saída
 
-HANDLE hSerial;
+// Região de Interesse (ROI) restrita à faixa útil da esteira (ajuste fino conforme posição da câmera 640x480)
+#define ROI_X 40
+#define ROI_Y 95
+#define ROI_W 560
+#define ROI_H 240
+
+// Limiar de brilho real do objeto sobre o backlight 24V (0 a 255):
+// Objetos opacos bloqueiam o backlight (brilho baixo, ex.: < 110); vidro deixa passar luz (brilho alto)
+#define LIMIAR_BRILHO_VIDRO 110.0
+
+HANDLE hSerial = INVALID_HANDLE_VALUE;
 
 using namespace std;
 using namespace cv;
@@ -32,19 +45,18 @@ using namespace ImGui;
 
 // Inicia a comunicação serial com a porta especificada e configura os parâmetros de comunicação
 bool InicializarSerial(const char* portaCOM, int baudRate) {
-    // Abre a conexão com a porta especificada
     hSerial = CreateFileA(portaCOM, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    
+
     if (hSerial == INVALID_HANDLE_VALUE) {
         return false;
     }
 
-    // Configura os parâmetros de comunicação (Baud Rate, 8 bits de dados, 1 stop bit, sem paridade)
-    DCB dcbSerialParams = {0};
+    DCB dcbSerialParams = { 0 };
     dcbSerialParams.DCBlength = sizeof(dcbSerialParams);
-    
+
     if (!GetCommState(hSerial, &dcbSerialParams)) {
         CloseHandle(hSerial);
+        hSerial = INVALID_HANDLE_VALUE;
         return false;
     }
 
@@ -55,19 +67,20 @@ bool InicializarSerial(const char* portaCOM, int baudRate) {
 
     if (!SetCommState(hSerial, &dcbSerialParams)) {
         CloseHandle(hSerial);
+        hSerial = INVALID_HANDLE_VALUE;
         return false;
     }
 
-    // Define os timeouts para garantir que a thread principal não trave
-    COMMTIMEOUTS timeouts = {0};
+    COMMTIMEOUTS timeouts = { 0 };
     timeouts.ReadIntervalTimeout = 50;
     timeouts.ReadTotalTimeoutConstant = 50;
     timeouts.ReadTotalTimeoutMultiplier = 10;
     timeouts.WriteTotalTimeoutConstant = 50;
     timeouts.WriteTotalTimeoutMultiplier = 10;
-    
+
     if (!SetCommTimeouts(hSerial, &timeouts)) {
         CloseHandle(hSerial);
+        hSerial = INVALID_HANDLE_VALUE;
         return false;
     }
 
@@ -78,27 +91,22 @@ bool InicializarSerial(const char* portaCOM, int baudRate) {
 void EnviarComandoSerial(char comando) {
     if (hSerial != INVALID_HANDLE_VALUE) {
         DWORD bytesEscritos;
-        
-        // Envia o caractere (1 byte) e registra o total de bytes efetivamente transmitidos
         if (!WriteFile(hSerial, &comando, 1, &bytesEscritos, NULL)) {
             cerr << "Erro ao enviar comando serial: " << comando << endl;
         }
     }
 }
 
-// Inicialização da janela:
+// Inicialização da janela
 GLFWwindow* StartWindow(int width, int height, const char* Esteira) {
     if (!glfwInit()) {
         cerr << "Falha ao inicializar GLFW" << endl;
         return nullptr;
     }
 
-    // Configurações do OpenGL
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-
-    // Abre a interface em tela cheia
     glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
 
     GLFWwindow* window = glfwCreateWindow(width, height, Esteira, nullptr, nullptr);
@@ -114,15 +122,14 @@ GLFWwindow* StartWindow(int width, int height, const char* Esteira) {
     return window;
 }
 
-// Inicialização do Contexto do ImGui:
+// Inicialização do Contexto do ImGui
 void startImGui(GLFWwindow* window) {
     IMGUI_CHECKVERSION();
     CreateContext();
-    ImGuiIO& io = GetIO(); (void)io;
+    ImGuiIO& io = GetIO();
+    (void)io;
 
     StyleColorsDark();
-
-    // Centraliza o título da janela
     GetStyle().WindowTitleAlign = ImVec2(0.5f, 0.5f);
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
@@ -131,14 +138,9 @@ void startImGui(GLFWwindow* window) {
 
 // Função para centralizar o texto
 void TextoCentralizado(const char* texto) {
-    // Calcula o tamanho da janela e o tamanho do texto
     float larguraJanela = ImGui::GetWindowWidth();
     float larguraTexto = ImGui::CalcTextSize(texto).x;
-
-    // Define a nova posição X do cursor
     ImGui::SetCursorPosX((larguraJanela - larguraTexto) * 0.5f);
-    
-    // Desenha o texto
     ImGui::Text("%s", texto);
 }
 
@@ -146,7 +148,6 @@ void TextoCentralizado(const char* texto) {
 void TextoColoridoCentralizado(ImVec4 cor, const char* texto) {
     float larguraJanela = ImGui::GetWindowWidth();
     float larguraTexto = ImGui::CalcTextSize(texto).x;
-
     ImGui::SetCursorPosX((larguraJanela - larguraTexto) * 0.5f);
     ImGui::TextColored(cor, "%s", texto);
 }
@@ -180,195 +181,273 @@ const char* status(Estados estado) {
     }
 }
 
-void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool& estadoLuz, bool& estadoEsteira, Mat& frame, Mat& frameReferencia, Mat& frameDiff, Mat& frameThresh, Mat& frameMorph, int& numContornos, int& total_V, int& total_O){
+void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool& estadoLuz, bool& estadoEsteira,
+           Mat& frame, Mat& frameReferencia, Mat& frameDiff, Mat& frameThresh, Mat& frameMorph,
+           int& numContornos, int& total_V, int& total_O, int& framesSemPeca) {
 
-        bool pecadetectada = false;
-        int tipo = 0; // 0 - nada; 1 - vidro; 2 - descarte;
-        
-        if (estadoEsteira && !frame.empty() && !frameReferencia.empty()) {
-            cv::Mat grayAtual, grayRef;
-            
-            // 1. Converte ambos para escala de cinza
-            cv::cvtColor(frame, grayAtual, cv::COLOR_BGR2GRAY);
-            cv::cvtColor(frameReferencia, grayRef, cv::COLOR_BGR2GRAY);
-        
-            // 2. Aplica desfoque para suavizar ruídos da esteira
-            cv::GaussianBlur(grayAtual, grayAtual, cv::Size(5, 5), 0);
-            cv::GaussianBlur(grayRef, grayRef, cv::Size(5, 5), 0);
+    bool pecadetectada = false;
+    int tipo = 0; // 0 - nada; 1 - vidro; 2 - descarte
 
-            // 3. Diferença Absoluta
-            cv::absdiff(grayRef, grayAtual, frameDiff);
-            cv::addWeighted(frameDiff, 3.0, frameDiff, 0, 0, frameDiff);
+    if (estadoEsteira && !frame.empty() && !frameReferencia.empty()) {
+        // Garante que a ROI esteja dentro dos limites do frame atual
+        cv::Rect roiEsteira(ROI_X, ROI_Y, ROI_W, ROI_H);
+        roiEsteira &= cv::Rect(0, 0, frame.cols, frame.rows);
 
-            // 4. Limiarização
-            cv::threshold(frameDiff, frameThresh, 90, 255, cv::THRESH_BINARY);
+        // Desenha o limite da zona de inspeção (ROI) em azul discreto para referência visual
+        cv::rectangle(frame, roiEsteira, cv::Scalar(255, 180, 0), 1);
 
-            // 5. Fechamento Morfológico 
-            cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(15, 15));
-            cv::morphologyEx(frameThresh, frameMorph, cv::MORPH_CLOSE, kernel);
+        cv::Mat grayAtualFull, grayRefFull;
+        cv::cvtColor(frame, grayAtualFull, cv::COLOR_BGR2GRAY);
+        cv::cvtColor(frameReferencia, grayRefFull, cv::COLOR_BGR2GRAY);
 
-           // 6. Encontra os contornos dos fragmentos
-            std::vector<std::vector<cv::Point>> contornos;
-            cv::findContours(frameMorph, contornos, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        cv::GaussianBlur(grayAtualFull, grayAtualFull, cv::Size(5, 5), 0);
+        cv::GaussianBlur(grayRefFull, grayRefFull, cv::Size(5, 5), 0);
 
-            // Agrupar todos os pontos válidos num único vector
-            std::vector<cv::Point> todosOsPontos;
-            
-            for (size_t i = 0; i < contornos.size(); i++) {
-                if (contornos[i].size() > 5) {
-                    todosOsPontos.insert(todosOsPontos.end(), contornos[i].begin(), contornos[i].end());
+        // Recorta apenas a faixa útil da esteira para eliminar ruídos externos e bordas estruturais
+        cv::Mat grayAtual = grayAtualFull(roiEsteira);
+        cv::Mat grayRef = grayRefFull(roiEsteira);
+
+        // 3. Diferença Absoluta com ganho moderado (evita amplificar sombras dos gomos da esteira)
+        cv::Mat diffRoi, threshRoi, morphRoi;
+        cv::absdiff(grayRef, grayAtual, diffRoi);
+        cv::addWeighted(diffRoi, 1.6, diffRoi, 0, 0, diffRoi);
+
+        // 4. Limiarização
+        cv::threshold(diffRoi, threshRoi, 65, 255, cv::THRESH_BINARY);
+
+        // 5. Fechamento Morfológico moderado (une bordas do vidro sem fundir gomos vizinhos)
+        cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7));
+        cv::morphologyEx(threshRoi, morphRoi, cv::MORPH_CLOSE, kernel);
+
+        // Atualiza as matrizes de debug no tamanho completo para exibição no ImGui
+        frameDiff = cv::Mat::zeros(frame.size(), CV_8UC1);
+        frameThresh = cv::Mat::zeros(frame.size(), CV_8UC1);
+        frameMorph = cv::Mat::zeros(frame.size(), CV_8UC1);
+        diffRoi.copyTo(frameDiff(roiEsteira));
+        threshRoi.copyTo(frameThresh(roiEsteira));
+        morphRoi.copyTo(frameMorph(roiEsteira));
+
+        // 6. Encontra os contornos dentro da ROI
+        std::vector<std::vector<cv::Point>> contornos;
+        cv::findContours(morphRoi, contornos, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+        // Filtra contornos microscópicos antes de agrupar (cálculo manual sem cv::boundingRect)
+        std::vector<cv::Rect> caixasCandidatas;
+        for (size_t i = 0; i < contornos.size(); i++) {
+            if (contornos[i].size() > 5) {
+                int cMinX = contornos[i][0].x;
+                int cMaxX = contornos[i][0].x;
+                int cMinY = contornos[i][0].y;
+                int cMaxY = contornos[i][0].y;
+
+                for (size_t k = 1; k < contornos[i].size(); k++) {
+                    const cv::Point& pt = contornos[i][k];
+                    if (pt.x < cMinX) cMinX = pt.x;
+                    if (pt.x > cMaxX) cMaxX = pt.x;
+                    if (pt.y < cMinY) cMinY = pt.y;
+                    if (pt.y > cMaxY) cMaxY = pt.y;
+                }
+
+                int larguraContorno = cMaxX - cMinX;
+                int alturaContorno = cMaxY - cMinY;
+
+                if (larguraContorno > 0 && alturaContorno > 0) {
+                    cv::Rect r(cMinX, cMinY, larguraContorno, alturaContorno);
+                    if (r.area() >= 80) {
+                        caixasCandidatas.push_back(r);
+                    }
                 }
             }
+        }
 
-            numContornos = 0;
+        // Agrupa apenas fragmentos próximos pertencentes à mesma peça
+        std::vector<bool> visitado(caixasCandidatas.size(), false);
+        std::vector<cv::Rect> grupos;
 
-            if (todosOsPontos.size() > 50) {
-                
-                // ABORDAGEM MANUAL: Encontra os limites mínimo e máximo (substitui o boundingBox e minAreaRect)
-                int minX = 99999, maxX = -1;
-                int minY = 99999, maxY = -1;
-                
-                for (const auto& p : todosOsPontos) {
-                    if (p.x < minX) minX = p.x;
-                    if (p.x > maxX) maxX = p.x;
-                    if (p.y < minY) minY = p.y;
-                    if (p.y > maxY) maxY = p.y;
-                }
+        for (size_t i = 0; i < caixasCandidatas.size(); i++) {
+            if (visitado[i]) continue;
 
-                int largura = maxX - minX;
-                int altura = maxY - minY;
-                int areaAprox = largura * altura; // Aproximação retangular da área
-                    
-                // Filtra ruídos usando a área aproximada
-                if (areaAprox > tamMinimo) { 
-                    
-                    // Cálculo manual da proporção
-                    float proporcao = 0.0f;
-                    if (altura > 0 && largura > 0) {
-                        proporcao = (largura < altura) ? ((float)largura / altura) : ((float)altura / largura);
+            visitado[i] = true;
+            cv::Rect grupoAtual = caixasCandidatas[i];
+            bool expandiu = true;
+
+            while (expandiu) {
+                expandiu = false;
+                for (size_t j = 0; j < caixasCandidatas.size(); j++) {
+                    if (visitado[j]) continue;
+
+                    const cv::Rect& c = caixasCandidatas[j];
+
+                    int dx = 0;
+                    if (c.x > grupoAtual.x + grupoAtual.width) dx = c.x - (grupoAtual.x + grupoAtual.width);
+                    else if (grupoAtual.x > c.x + c.width) dx = grupoAtual.x - (c.x + c.width);
+
+                    int dy = 0;
+                    if (c.y > grupoAtual.y + grupoAtual.height) dy = c.y - (grupoAtual.y + grupoAtual.height);
+                    else if (grupoAtual.y > c.y + c.height) dy = grupoAtual.y - (c.y + c.height);
+
+                    double dist = std::sqrt((double)dx * dx + (double)dy * dy);
+
+                    if (dist <= DIST_MAX_AGRUPAMENTO) {
+                        int xMin = std::min(grupoAtual.x, c.x);
+                        int yMin = std::min(grupoAtual.y, c.y);
+                        int xMax = std::max(grupoAtual.x + grupoAtual.width, c.x + c.width);
+                        int yMax = std::max(grupoAtual.y + grupoAtual.height, c.y + c.height);
+                        grupoAtual = cv::Rect(xMin, yMin, xMax - xMin, yMax - yMin);
+                        visitado[j] = true;
+                        expandiu = true;
                     }
+                }
+            }
+            grupos.push_back(grupoAtual);
+        }
 
-                    // Verificação de borda com base nos limites encontrados
-                    bool tocaBorda = (minX <= 5 || minY <= 5 || 
-                                     maxX >= (frame.cols - 5) || 
-                                     maxY >= (frame.rows - 5));
+        numContornos = 0;
+        tipo = 0;
 
-                    if (proporcao > 0.3f && proporcao < 3.0f) {
-                        numContornos = 1; 
-                        pecadetectada = true;
+        for (size_t g = 0; g < grupos.size(); g++) {
+            const cv::Rect& boxRoi = grupos[g];
+            int areaAprox = boxRoi.width * boxRoi.height;
 
-                        // Cria a caixa delimitadora com base nos pontos extremos
-                        cv::Rect boundingBox(minX, minY, largura, altura);
+            // Ignora caixas que ocupam quase a largura inteira da ROI (ruído residual de gomos)
+            bool larguraExcessiva = (boxRoi.width > (int)(roiEsteira.width * 0.75));
 
-                        if (tocaBorda) {
-                            // Objeto a entrar/sair: retângulo amarelo
-                            cv::rectangle(frame, boundingBox, cv::Scalar(0, 255, 255), 2);
+            if (!larguraExcessiva && areaAprox > tamMinimo && boxRoi.width > 0 && boxRoi.height > 0) {
+                float proporcao = (boxRoi.width < boxRoi.height)
+                    ? ((float)boxRoi.width / boxRoi.height)
+                    : ((float)boxRoi.height / boxRoi.width);
+
+                cv::Mat objMorph = morphRoi(boxRoi);
+                double pixelsBrancos = (double)cv::countNonZero(objMorph);
+                double densidade = pixelsBrancos / (double)areaAprox;
+
+                // Verifica borda apenas na entrada/saída horizontal da ROI (esquerda/direita)
+                bool tocaBorda = (boxRoi.x <= 8 || (boxRoi.x + boxRoi.width) >= (roiEsteira.width - 8));
+
+                if (proporcao > 0.25f && proporcao < 4.0f && densidade >= DENSIDADE_MINIMA) {
+                    numContornos++;
+                    pecadetectada = true;
+
+                    // Converte coordenadas locais da ROI para o frame completo
+                    cv::Rect boxFrame(boxRoi.x + roiEsteira.x, boxRoi.y + roiEsteira.y, boxRoi.width, boxRoi.height);
+
+                    if (tocaBorda) {
+                        // Objeto entrando/saindo da zona de inspeção: retângulo amarelo
+                        cv::rectangle(frame, boxFrame, cv::Scalar(0, 255, 255), 2);
+                    } else {
+                        // Calcula o brilho SOMENTE sobre os pixels do objeto (objMorph > 0), sem contaminar com o fundo claro
+                        cv::Mat objGray = grayAtual(boxRoi);
+                        cv::Scalar mediaBrilho = cv::mean(objGray, objMorph);
+
+                        if (mediaBrilho[0] > LIMIAR_BRILHO_VIDRO) {
+                            tipo = 1; // Vidro (deixa passar luz do backlight)
+                            cv::rectangle(frame, boxFrame, cv::Scalar(0, 255, 0), 2);
                         } else {
-                            // Cria a máscara sólida preenchendo o retângulo para extrair o brilho
-                            cv::Mat mascara = cv::Mat::zeros(frameMorph.size(), CV_8UC1);
-                            cv::rectangle(mascara, boundingBox, cv::Scalar(255), cv::FILLED);
-
-                            cv::Scalar mediaBrilho = cv::mean(grayAtual, mascara);
-                            
-                            if (mediaBrilho[0] > contraste) { 
-                                tipo = 1; // Vidro
-                                cv::rectangle(frame, boundingBox, cv::Scalar(0, 255, 0), 2); // Verde
-                            } else {
-                                tipo = 2; // Descarte
-                                cv::rectangle(frame, boundingBox, cv::Scalar(0, 0, 255), 2); // Vermelho
-                            }
+                            tipo = 2; // Descarte (opaco bloqueia o backlight)
+                            cv::rectangle(frame, boxFrame, cv::Scalar(0, 0, 255), 2);
                         }
                     }
                 }
-            } else {
-                tipo = 0;
             }
         }
-            
-    switch (_estado){
-        
-        // Estado inicial, a interface foi gerada mas nenhuma ação foi tomada
+
+        // Adaptação suave do fundo quando não há peça detectada (absorve movimento contínuo dos gomos da esteira)
+        if (!pecadetectada) {
+            cv::Mat refFloat, atualFloat;
+            frameReferencia.convertTo(refFloat, CV_32FC3);
+            frame.convertTo(atualFloat, CV_32FC3);
+            cv::addWeighted(refFloat, 0.85, atualFloat, 0.15, 0.0, refFloat);
+            refFloat.convertTo(frameReferencia, CV_8UC3);
+        }
+    }
+
+    switch (_estado) {
         case PREPARACAO:
             estadoCamera = false;
             estadoLuz = false;
             estadoEsteira = false;
             break;
 
-        // A câmera foi iniciada e a imagem está sendo mostrada na tela
         case CAMERAON:
             estadoCamera = true;
             estadoLuz = false;
             estadoEsteira = false;
-        break;
+            break;
 
         case LUZON:
             estadoCamera = false;
             estadoLuz = true;
             estadoEsteira = false;
-        break;
-        
-        // A câmera e a iluminação estão ligadas, aguarda apenas o comando da esteira
+            break;
+
         case ESTEIRAOFF:
             estadoCamera = true;
             estadoLuz = true;
             estadoEsteira = false;
-        break;
+            break;
 
-        // A esteira foi iniciada e o sistema de visão entrou em operação
-        // envia sinal para a catraca até que identifique um contorno fechado
         case SEMPECA:
-            
             estadoCamera = true;
             estadoLuz = true;
             estadoEsteira = true;
-            
-            if (tipo == 1){
+
+            if (tipo == 1) {
+                framesSemPeca = 0;
                 EnviarComandoSerial('T'); // Objeto fechado na tela: trava a catraca
                 EnviarComandoSerial('V'); // Processamento concluído: separa vidro
                 _estado = VIDRO;
                 _estadoAnterior = SEMPECA;
                 total_V++;
-            }
-            else if (tipo == 2){
+            } else if (tipo == 2) {
+                framesSemPeca = 0;
                 EnviarComandoSerial('T'); // Objeto fechado na tela: trava a catraca
                 EnviarComandoSerial('D'); // Processamento concluído: separa descarte
                 total_O++;
                 _estado = DESCARTE;
                 _estadoAnterior = SEMPECA;
             }
-        break;
+            break;
 
-        // Classifica o contorno baseado em contraste e adiciona ao contador
-        // Envia sinal para fechar a catraca e orientar o separador
         case VIDRO:
             if (tipo == 0) {
-                EnviarComandoSerial('L'); // Objeto saiu da visão: libera próxima peça
-                _estado = SEMPECA;
-                _estadoAnterior = VIDRO;
+                framesSemPeca++;
+                if (framesSemPeca >= FRAMES_DEBOUNCE_SAIDA) {
+                    framesSemPeca = 0;
+                    EnviarComandoSerial('L'); // Objeto saiu da visão: libera próxima peça
+                    _estado = SEMPECA;
+                    _estadoAnterior = VIDRO;
+                }
+            } else {
+                framesSemPeca = 0;
             }
-        break;
+            break;
 
-        // Classifica o contorno baseado em contraste e adiciona ao contador
-        // Envia sinal para fechar a catraca e orientar o separador
         case DESCARTE:
             if (tipo == 0) {
-                EnviarComandoSerial('L'); // Objeto saiu da visão: libera próxima peça
-                _estado = SEMPECA;
-                _estadoAnterior = DESCARTE;
+                framesSemPeca++;
+                if (framesSemPeca >= FRAMES_DEBOUNCE_SAIDA) {
+                    framesSemPeca = 0;
+                    EnviarComandoSerial('L'); // Objeto saiu da visão: libera próxima peça
+                    _estado = SEMPECA;
+                    _estadoAnterior = DESCARTE;
+                }
+            } else {
+                framesSemPeca = 0;
             }
-        break;
+            break;
 
-        // Gera mensagens de erro e orientações
-        // Trava a esteira
         case ERRO:
             EnviarComandoSerial('P'); // Garante que a esteira pare
             EnviarComandoSerial('T'); // Garante que a catraca não libere peças
-        break;
-    }    
+            break;
+    }
 }
 
-// Renderização da interface do ImGui:
-void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCamera, GLuint textReferencia, GLuint textDiff, GLuint textThresh, GLuint textMorph, int numContornos, bool& estadoEsteira, bool& estadoCamera, bool&estadoCameraAnterior, bool& estadoLuz, double tempo, int& total_V, int& total_O) {
+// Renderização da interface do ImGui
+void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCamera, GLuint textReferencia,
+                       GLuint textDiff, GLuint textThresh, GLuint textMorph, int numContornos,
+                       bool& estadoEsteira, bool& estadoCamera, bool& estadoCameraAnterior,
+                       bool& estadoLuz, double tempo, int& total_V, int& total_O) {
 
     // Estados
     SetNextWindowPos(ImVec2(1180, 450), ImGuiCond_Once);
@@ -390,7 +469,6 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     Text("  Vitor Pazetto");
     Separator();
     End();
-    
 
     // Tempo
     int horas = (int)tempo / 3600;
@@ -399,7 +477,6 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     SetNextWindowPos(ImVec2(1180, 10), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(150, 50), ImGuiCond_Once);
     Begin("Tempo de operação", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-    // Monta o texto do cronômetro antes de enviar para centralizar
     char bufferCronometro[64];
     snprintf(bufferCronometro, sizeof(bufferCronometro), "%02d:%02d:%02d", horas, minutos, segundos);
     TextoColoridoCentralizado(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), bufferCronometro);
@@ -409,35 +486,33 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(750, 530), ImGuiCond_Once);
     Begin("Live camera", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-    
-    if (estadoCamera){
-        if (textCamera){
-            SetCursorPosX((750 - 640) * 0.5f); // Centraliza a imagem da câmera
+
+    if (estadoCamera) {
+        if (textCamera) {
+            SetCursorPosX((750 - 640) * 0.5f);
             Image((void*)(intptr_t)textCamera, ImVec2(640, 480));
         } else {
-            SetCursorPosY((530 - 20) * 0.5f); // Centraliza o texto
+            SetCursorPosY((530 - 20) * 0.5f);
             TextoCentralizado("Sem sinal de imagem.");
         }
     } else {
-        SetCursorPosY((530 - 20) * 0.5f); // Centraliza o texto
+        SetCursorPosY((530 - 20) * 0.5f);
         TextoCentralizado("Câmera desligada, aguardando comando.");
     }
-
     End();
 
     // Debug do processamento de visão
-    SetNextWindowPos(ImVec2(10, 550), ImGuiCond_Once); 
-    SetNextWindowSize(ImVec2(780, 240), ImGuiCond_Once); // Aumentamos a largura para acomodar 3 imagens
+    SetNextWindowPos(ImVec2(10, 550), ImGuiCond_Once);
+    SetNextWindowSize(ImVec2(780, 240), ImGuiCond_Once);
     Begin("Debug do Processamento de Visao");
-    
+
     if (estadoEsteira && textDiff && textThresh && textMorph) {
         Text("Subtracao (AbsDiff)");
         SameLine(260);
         Text("Limiar (Com Ruido)");
         SameLine(510);
         Text("Morfologia (Limpo)");
-        
-        // Exibe as três imagens lado a lado (Tamanho ajustado para caberem)
+
         Image((void*)(intptr_t)textDiff, ImVec2(240, 180));
         SameLine(260);
         Image((void*)(intptr_t)textThresh, ImVec2(240, 180));
@@ -448,31 +523,32 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
         TextoCentralizado("Inicie a esteira para visualizar o processamento.");
     }
     End();
-   
+
     // Botão de controle da esteira
-    ImGuiWindowFlags flagsBotaoE = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
+    ImGuiWindowFlags flagsBotaoE = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
     SetNextWindowPos(ImVec2(1180, 70), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(150, 80), ImGuiCond_Once);
     Begin("Interface de Controle da Esteira", NULL, flagsBotaoE);
-    PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f); 
-    if (estadoEsteira == true){
-        PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.1f, 1.0f)); // Vermelho
+    PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f);
+    if (estadoEsteira == true) {
+        PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.1f, 1.0f));
         PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.2f, 0.2f, 1.0f));
         if (Button("STOP", ImVec2(130, 50))) {
-            EnviarComandoSerial('P'); // Para o motor da esteira
-            EnviarComandoSerial('T'); // Trava a catraca para reter a fila
+            EnviarComandoSerial('P');
+            EnviarComandoSerial('T');
             _estadoAnterior = _estado;
             _estado = ESTEIRAOFF;
             estadoCameraAnterior = false;
         }
         PopStyleColor(2);
     } else {
-        PushStyleColor(ImGuiCol_Button, ImVec4(0.1f, 0.8f, 0.1f, 1.0f)); // Verde
+        PushStyleColor(ImGuiCol_Button, ImVec4(0.1f, 0.8f, 0.1f, 1.0f));
         PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 1.0f, 0.2f, 1.0f));
         if (Button("START", ImVec2(130, 50))) {
-            if (_estado == ESTEIRAOFF){
-                EnviarComandoSerial('E'); // Liga o motor da esteira
-                EnviarComandoSerial('L'); // Libera a entrada da primeira peça
+            if (_estado == ESTEIRAOFF) {
+                EnviarComandoSerial('E');
+                EnviarComandoSerial('L');
                 _estado = SEMPECA;
                 _estadoAnterior = ESTEIRAOFF;
             } else {
@@ -486,19 +562,20 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     End();
 
     // Botão de controle da câmera
-    ImGuiWindowFlags flagsBotaoC = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
+    ImGuiWindowFlags flagsBotaoC = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
     SetNextWindowPos(ImVec2(1180, 280), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(150, 80), ImGuiCond_Once);
     Begin("Interface de Controle da Câmera", NULL, flagsBotaoC);
-    PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f); 
-    if (estadoCamera == true){
-        PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.1f, 1.0f)); // Vermelho
+    PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f);
+    if (estadoCamera == true) {
+        PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.1f, 1.0f));
         PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.2f, 0.2f, 1.0f));
         if (Button("Câmera", ImVec2(130, 50))) {
-            if (_estado == ESTEIRAOFF){
+            if (_estado == ESTEIRAOFF) {
                 _estadoAnterior = ESTEIRAOFF;
                 _estado = LUZON;
-            } else if (_estado == CAMERAON){
+            } else if (_estado == CAMERAON) {
                 _estadoAnterior = CAMERAON;
                 _estado = PREPARACAO;
             } else {
@@ -508,16 +585,16 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
         }
         PopStyleColor(2);
     } else {
-        PushStyleColor(ImGuiCol_Button, ImVec4(0.1f, 0.8f, 0.1f, 1.0f)); // Verde
+        PushStyleColor(ImGuiCol_Button, ImVec4(0.1f, 0.8f, 0.1f, 1.0f));
         PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 1.0f, 0.2f, 1.0f));
         if (Button("Câmera", ImVec2(130, 50))) {
-            if (_estado == PREPARACAO){
+            if (_estado == PREPARACAO) {
                 _estadoAnterior = PREPARACAO;
                 _estado = CAMERAON;
-            } else if (_estado == LUZON){
+            } else if (_estado == LUZON) {
                 _estadoAnterior = LUZON;
                 _estado = ESTEIRAOFF;
-            } 
+            }
         }
         PopStyleColor(2);
     }
@@ -525,23 +602,24 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     End();
 
     // Botão de controle da luz
-    ImGuiWindowFlags flagsBotaoL = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
+    ImGuiWindowFlags flagsBotaoL = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
     SetNextWindowPos(ImVec2(1180, 360), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(150, 80), ImGuiCond_Once);
     Begin("Interface de Controle da Luz", NULL, flagsBotaoL);
-    PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f); 
-    
-    if (estadoLuz == true){
-        PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f)); // Texto Preto
-        PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 0.0f, 1.0f)); // Amarelo
+    PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f);
+
+    if (estadoLuz == true) {
+        PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+        PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
         PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 0.2f, 1.0f));
-        
+
         if (Button("Iluminação", ImVec2(130, 50))) {
-            EnviarComandoSerial('O'); // Acende a iluminação
-            if (_estado == ESTEIRAOFF){
+            EnviarComandoSerial('O');
+            if (_estado == ESTEIRAOFF) {
                 _estadoAnterior = ESTEIRAOFF;
                 _estado = CAMERAON;
-            } else if (_estado == LUZON){
+            } else if (_estado == LUZON) {
                 _estadoAnterior = LUZON;
                 _estado = PREPARACAO;
             } else {
@@ -549,41 +627,41 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
                 _estado = ERRO;
             }
         }
-        PopStyleColor(3); 
+        PopStyleColor(3);
     } else {
-        PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 1.0f)); // Preto
+        PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
         PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.3f, 0.3f, 0.3f, 1.0f));
-        
-        if (Button("Iluminação", ImVec2(130, 50))) { 
-            EnviarComandoSerial('A'); // Acende a iluminação
-            if (_estado == PREPARACAO){
+
+        if (Button("Iluminação", ImVec2(130, 50))) {
+            EnviarComandoSerial('A');
+            if (_estado == PREPARACAO) {
                 _estadoAnterior = PREPARACAO;
                 _estado = LUZON;
-            } else if (_estado == CAMERAON){
+            } else if (_estado == CAMERAON) {
                 _estadoAnterior = CAMERAON;
                 _estado = ESTEIRAOFF;
-            } 
+            }
         }
-        PopStyleColor(2); 
+        PopStyleColor(2);
     }
-    
+
     PopStyleVar(1);
     End();
 
-    //Referência
+    // Referência
     SetNextWindowPos(ImVec2(770, 380), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(400, 160), ImGuiCond_Once);
     Begin("Imagem de Referência", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
-    if (estadoEsteira && textReferencia){
-        SetCursorPosX((400 - 320) * 0.5f); // Centraliza a imagem da referência
+    if (estadoEsteira && textReferencia) {
+        SetCursorPosX((400 - 320) * 0.5f);
         Image((void*)(intptr_t)textReferencia, ImVec2(320, 120));
     } else {
-        SetCursorPosY((160 - 20) * 0.5f); // Centraliza o texto
+        SetCursorPosY((160 - 20) * 0.5f);
         TextoCentralizado("Inicie a esteira para capturar a referência.");
     }
     End();
 
-    //Status da esteira
+    // Status da esteira
     SetNextWindowPos(ImVec2(770, 10), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(400, 150), ImGuiCond_Once);
     Begin("Status", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
@@ -598,25 +676,24 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
         Text("Inicie a esteira para iniciar a operação");
     } else {
         if (_estado == SEMPECA) {
-        Text("Aguardando Imagem");
+            Text("Aguardando Imagem");
         } else if (_estado == VIDRO) {
             Text("Objeto detectado:");
             SameLine();
             TextColored(ImVec4(0.1f, 0.8f, 0.1f, 1.0f), "VIDRO");
-        } else if (_estado == DESCARTE){
+        } else if (_estado == DESCARTE) {
             Text("Objeto detectado:");
             SameLine();
             TextColored(ImVec4(0.8f, 0.1f, 0.1f, 1.0f), "DESCARTE");
         }
     }
-
     End();
-    
+
     // Contagem de objetos
     SetNextWindowPos(ImVec2(770, 170), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(400, 200), ImGuiCond_Once);
     Begin("Contagem de objetos:", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
-    Text("Número de objetos detectados totais: %d", total_V+total_O);
+    Text("Número de objetos detectados totais: %d", total_V + total_O);
     Text("Número de objetos detectados em frame: %d", numContornos);
     Separator();
     Text("Número de objetos transparentes detectados: %d", total_V);
@@ -627,9 +704,9 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     // Mensagem de erro
     if (_estado == ERRO) {
         OpenPopup("Erro");
-    }    
+    }
 
-    if(BeginPopupModal("Erro", NULL, ImGuiWindowFlags_AlwaysAutoResize)){
+    if (BeginPopupModal("Erro", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
         if (_estadoAnterior == PREPARACAO) {
             TextoColoridoCentralizado(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "Para iniciar a esteira, a câmera e a iluminação devem estar ligadas.");
             Spacing();
@@ -657,7 +734,7 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
                 _estadoAnterior = ERRO;
                 CloseCurrentPopup();
             }
-        }else if (estadoEsteira == true) {
+        } else if (estadoEsteira == true) {
             TextoColoridoCentralizado(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "Pare a esteira antes de interromper a câmera ou a iluminação.");
             Spacing();
             SetCursorPosX((GetWindowWidth() - 120) * 0.5f);
@@ -669,17 +746,15 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
         }
         EndPopup();
     }
-
 }
 
-// Limpeza e encerramento do ImGui:
+// Limpeza e encerramento do ImGui
 void EndOperation(GLFWwindow* window) {
-    // Fecha a porta serial com segurança
     if (hSerial != INVALID_HANDLE_VALUE && hSerial != NULL) {
         CloseHandle(hSerial);
+        hSerial = INVALID_HANDLE_VALUE;
     }
 
-    // Encerra a interface gráfica
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     DestroyContext();
@@ -693,7 +768,6 @@ GLuint UpdateGLTexture(GLuint& textureID, const Mat& mat) {
     if (mat.empty()) return 0;
 
     Mat imagemConvertida;
-    // Converção do padrão do OpenCV (RGB ou Grayscale) para RGBA.
     if (mat.channels() == 3) {
         cvtColor(mat, imagemConvertida, COLOR_BGR2RGBA);
     } else if (mat.channels() == 1) {
@@ -702,7 +776,6 @@ GLuint UpdateGLTexture(GLuint& textureID, const Mat& mat) {
         imagemConvertida = mat.clone();
     }
 
-    // Gera o ID da textura no OpenGL
     if (textureID == 0) {
         glGenTextures(1, &textureID);
         glBindTexture(GL_TEXTURE_2D, textureID);
@@ -720,123 +793,111 @@ GLuint UpdateGLTexture(GLuint& textureID, const Mat& mat) {
 }
 
 int main() {
-
-    // Variáveis
     bool estadoCamera = false;
     bool estadoCameraAnterior = false;
+    bool estadoLuz = false;
+    bool estadoLuzAnterior = false;
     bool estadoEsteira = false;
     bool Referencia = false;
-    bool estadoLuz = false;
 
     double tempoOperacao = 0.0;
     double tempoJanela = glfwGetTime();
     int total_V = 0;
     int total_O = 0;
     int numContornos = 0;
+    int framesSemPeca = 0;
 
     Estados _estado = PREPARACAO;
     Estados _estadoAnterior = PREPARACAO;
-    
-    // Inicializa a janela
+
     GLFWwindow* window = StartWindow(800, 600, "Sistema de filtragem de vidro para reciclagem");
     if (!window) return -1;
 
     startImGui(window);
 
-    //Inicializa a comunicação serial
-    InicializarSerial("COM1", BAUDRATE);
-    if (!InicializarSerial("COM1", BAUDRATE)) {
+    if (!InicializarSerial("COM7", BAUDRATE)) {
         cerr << "Falha ao abrir a porta serial!" << endl;
-        // return -1; // Não abrirá o programa se não conseguir abrir a porta serial, mas o programa ainda funciona sem a comunicação serial
-    } 
+    }
 
-    // Chama a imagem da câmera (0 = Padrão notebook)
     VideoCapture cap(0, CAP_DSHOW);
     if (!cap.isOpened()) {
         cerr << "Erro ao abrir a câmera!" << endl;
     }
-    GLuint textureCamera = 0; // ID da textura - começa em 0
-    GLuint textureReferencia = 0; // ID da referência - começa em 0
-    GLuint textureDiff = 0; // ID da subtração - começa em 0
-    GLuint textureThresh = 0; // ID da limiarização - começa em 0
-    GLuint textureMorph = 0; // ID da morfologia - começa em 0
+
+    GLuint textureCamera = 0;
+    GLuint textureReferencia = 0;
+    GLuint textureDiff = 0;
+    GLuint textureThresh = 0;
+    GLuint textureMorph = 0;
     Mat frame, frameReferencia, frameDiff, frameThresh, frameMorph;
 
-    // Cor de fundo da janela
     ImVec4 clear_color = ImVec4(0.15f, 0.15f, 0.15f, 1.00f);
 
-    // Loop principal de exibição
     while (!glfwWindowShouldClose(window)) {
-
-        //captura de frame de referência
-        if (estadoCamera == true && estadoCameraAnterior == false){
+        // Marca captura de referência sempre que câmera ou iluminação forem ligadas
+        if ((estadoCamera && !estadoCameraAnterior) || (estadoLuz && !estadoLuzAnterior)) {
             Referencia = true;
         }
         estadoCameraAnterior = estadoCamera;
+        estadoLuzAnterior = estadoLuz;
 
-        // Botão esteira
+        // Captura o frame atual da câmera
+        if (estadoCamera && cap.isOpened()) {
+            cap >> frame;
+        }
+
+        // Atualiza cronômetro enquanto a esteira estiver ativa
         double tempoAtual = glfwGetTime();
-        if (estadoEsteira == true){ 
+        if (estadoEsteira) {
             tempoOperacao += (tempoAtual - tempoJanela);
-
-            if (Referencia == true){
-                    frameReferencia = frame.clone();
-                    UpdateGLTexture(textureReferencia, frameReferencia);
-                    Referencia = false;
-                }
         }
         tempoJanela = tempoAtual;
 
-        // Botão câmera
-        if (estadoCamera == true){
-            if (cap.isOpened()){
-                cap >> frame;
-            }
+        // Captura a referência com câmera e iluminação ativas e esteira parada
+        if (Referencia && estadoCamera && estadoLuz && !estadoEsteira && !frame.empty()) {
+            frameReferencia = frame.clone();
+            UpdateGLTexture(textureReferencia, frameReferencia);
+            Referencia = false;
         }
-    
-        Visao(_estado, _estadoAnterior, estadoCamera, estadoLuz, estadoEsteira, frame, frameReferencia, frameDiff, frameThresh, frameMorph, numContornos, total_V, total_O);
 
-        if (estadoCamera == true && (!frame.empty())){
+        Visao(_estado, _estadoAnterior, estadoCamera, estadoLuz, estadoEsteira,
+              frame, frameReferencia, frameDiff, frameThresh, frameMorph,
+              numContornos, total_V, total_O, framesSemPeca);
+
+        if (estadoCamera && !frame.empty()) {
             UpdateGLTexture(textureCamera, frame);
         }
 
-        if (estadoEsteira == true && !frameDiff.empty() && !frameThresh.empty() && !frameMorph.empty()) {
+        if (estadoEsteira && !frameDiff.empty() && !frameThresh.empty() && !frameMorph.empty()) {
             UpdateGLTexture(textureDiff, frameDiff);
             UpdateGLTexture(textureThresh, frameThresh);
             UpdateGLTexture(textureMorph, frameMorph);
         }
 
-        // Processa eventos do GLFW
         glfwPollEvents();
 
-        // Inicia um novo frame do ImGui
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         NewFrame();
 
-        // Desenha a interface do ImGui
-        desenharInterface(_estado, _estadoAnterior, textureCamera, textureReferencia, textureDiff, textureThresh, textureMorph, numContornos, estadoEsteira, estadoCamera, estadoCameraAnterior, estadoLuz, tempoOperacao, total_V, total_O);
+        desenharInterface(_estado, _estadoAnterior, textureCamera, textureReferencia,
+                          textureDiff, textureThresh, textureMorph, numContornos,
+                          estadoEsteira, estadoCamera, estadoCameraAnterior,
+                          estadoLuz, tempoOperacao, total_V, total_O);
 
-        // Renderiza o ImGui
         Render();
 
-        // Aplica cor e lipa o buffer
         int display_w, display_h;
         glfwGetFramebufferSize(window, &display_w, &display_h);
         glViewport(0, 0, display_w, display_h);
         glClearColor(clear_color.x, clear_color.y, clear_color.z, clear_color.w);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        //Desenha os dados do ImGui usando o backend do OpenGL3
         ImGui_ImplOpenGL3_RenderDrawData(GetDrawData());
-
-        // Troca os buffers da janela
         glfwSwapBuffers(window);
     }
 
-    //Encerra a câmera
-    if (cap.isOpened())  cap.release();
-
+    if (cap.isOpened()) cap.release();
     EndOperation(window);
 
     return 0;
