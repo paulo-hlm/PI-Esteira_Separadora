@@ -18,12 +18,13 @@
 #include <GLFW/glfw3.h>
 
 #define BAUDRATE 9600
-#define contraste 20
-#define tamMinimo 500
+#define kernelSize 6
+#define contraste 10
+#define tamMinimo 600
 #define ruido 10
-#define Limiar 70
+#define Limiar 200
 #define tempoTela 1000
-#define DIST_MAX_AGRUPAMENTO 35.0 // Distância máxima (em px) para unir fragmentos do mesmo vidro sem puxar a esteira toda
+#define DIST_MAX_AGRUPAMENTO 20.0 // Distância máxima (em px) para unir fragmentos do mesmo vidro sem puxar a esteira toda
 #define DENSIDADE_MINIMA 0.22     // Fração mínima de pixels brancos dentro da caixa
 #define FRAMES_DEBOUNCE_SAIDA 4   // Quadros consecutivos sem peça para confirmar saída
 
@@ -183,7 +184,7 @@ const char* status(Estados estado) {
 
 void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool& estadoLuz, bool& estadoEsteira,
            Mat& frame, Mat& frameReferencia, Mat& frameDiff, Mat& frameThresh, Mat& frameMorph,
-           int& numContornos, int& total_V, int& total_O, int& framesSemPeca) {
+           int& numContornos, int& total_V, int& total_O, int& framesSemPeca, bool& Referencia) {
 
     bool pecadetectada = false;
     int tipo = 0; // 0 - nada; 1 - vidro; 2 - descarte
@@ -213,10 +214,10 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
         cv::addWeighted(diffRoi, 1.6, diffRoi, 0, 0, diffRoi);
 
         // 4. Limiarização
-        cv::threshold(diffRoi, threshRoi, 65, 255, cv::THRESH_BINARY);
+        cv::threshold(diffRoi, threshRoi, Limiar, 255, cv::THRESH_BINARY);
 
         // 5. Fechamento Morfológico moderado (une bordas do vidro sem fundir gomos vizinhos)
-        cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7));
+        cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(kernelSize, kernelSize));
         cv::morphologyEx(threshRoi, morphRoi, cv::MORPH_CLOSE, kernel);
 
         // Atualiza as matrizes de debug no tamanho completo para exibição no ImGui
@@ -322,20 +323,27 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
                 double densidade = pixelsBrancos / (double)areaAprox;
 
                 // Verifica borda apenas na entrada/saída horizontal da ROI (esquerda/direita)
-                bool tocaBorda = (boxRoi.x <= 8 || (boxRoi.x + boxRoi.width) >= (roiEsteira.width - 8));
+                bool tocaBordaHorizontal = (boxRoi.x <= 8 || (boxRoi.x + boxRoi.width) >= (roiEsteira.width - 8));
+                bool tocaBordaVertical = (boxRoi.y <= 4 || (boxRoi.y + boxRoi.height) >= (roiEsteira.height - 4));
+                bool tocaLimiteRoi = (tocaBordaHorizontal || tocaBordaVertical);
+                bool retanguloVertical = (boxRoi.height > boxRoi.width);
 
-                if (proporcao > 0.25f && proporcao < 4.0f && densidade >= DENSIDADE_MINIMA) {
+                // Ignora por completo retângulos verticais que encostam em qualquer limite da ROI
+                if (!(retanguloVertical && tocaLimiteRoi) &&
+                    proporcao > 0.25f && proporcao < 4.0f && densidade >= DENSIDADE_MINIMA) {
+
                     numContornos++;
                     pecadetectada = true;
 
                     // Converte coordenadas locais da ROI para o frame completo
-                    cv::Rect boxFrame(boxRoi.x + roiEsteira.x, boxRoi.y + roiEsteira.y, boxRoi.width, boxRoi.height);
+                    cv::Rect boxFrame(boxRoi.x + roiEsteira.x, boxRoi.y + roiEsteira.y,
+                                    boxRoi.width, boxRoi.height);
 
-                    if (tocaBorda) {
-                        // Objeto entrando/saindo da zona de inspeção: retângulo amarelo
+                    if (tocaBordaHorizontal) {
+                        // Objeto entrando/saindo nas laterais da zona de inspeção: retângulo amarelo
                         cv::rectangle(frame, boxFrame, cv::Scalar(0, 255, 255), 2);
                     } else {
-                        // Calcula o brilho SOMENTE sobre os pixels do objeto (objMorph > 0), sem contaminar com o fundo claro
+                        // Calcula o brilho SOMENTE sobre os pixels do objeto (objMorph > 0)
                         cv::Mat objGray = grayAtual(boxRoi);
                         cv::Scalar mediaBrilho = cv::mean(objGray, objMorph);
 
@@ -351,14 +359,6 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
             }
         }
 
-        // Adaptação suave do fundo quando não há peça detectada (absorve movimento contínuo dos gomos da esteira)
-        if (!pecadetectada) {
-            cv::Mat refFloat, atualFloat;
-            frameReferencia.convertTo(refFloat, CV_32FC3);
-            frame.convertTo(atualFloat, CV_32FC3);
-            cv::addWeighted(refFloat, 0.85, atualFloat, 0.15, 0.0, refFloat);
-            refFloat.convertTo(frameReferencia, CV_8UC3);
-        }
     }
 
     switch (_estado) {
@@ -394,15 +394,14 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
             if (tipo == 1) {
                 framesSemPeca = 0;
                 EnviarComandoSerial('T'); // Objeto fechado na tela: trava a catraca
-                EnviarComandoSerial('V'); // Processamento concluído: separa vidro
                 _estado = VIDRO;
                 _estadoAnterior = SEMPECA;
                 total_V++;
             } else if (tipo == 2) {
                 framesSemPeca = 0;
                 EnviarComandoSerial('T'); // Objeto fechado na tela: trava a catraca
-                EnviarComandoSerial('D'); // Processamento concluído: separa descarte
                 total_O++;
+                EnviarComandoSerial('D');
                 _estado = DESCARTE;
                 _estadoAnterior = SEMPECA;
             }
@@ -413,6 +412,7 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
                 framesSemPeca++;
                 if (framesSemPeca >= FRAMES_DEBOUNCE_SAIDA) {
                     framesSemPeca = 0;
+                    EnviarComandoSerial('V');
                     EnviarComandoSerial('L'); // Objeto saiu da visão: libera próxima peça
                     _estado = SEMPECA;
                     _estadoAnterior = VIDRO;
@@ -427,6 +427,7 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
                 framesSemPeca++;
                 if (framesSemPeca >= FRAMES_DEBOUNCE_SAIDA) {
                     framesSemPeca = 0;
+                    EnviarComandoSerial('V');
                     EnviarComandoSerial('L'); // Objeto saiu da visão: libera próxima peça
                     _estado = SEMPECA;
                     _estadoAnterior = DESCARTE;
@@ -447,7 +448,7 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
 void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCamera, GLuint textReferencia,
                        GLuint textDiff, GLuint textThresh, GLuint textMorph, int numContornos,
                        bool& estadoEsteira, bool& estadoCamera, bool& estadoCameraAnterior,
-                       bool& estadoLuz, double tempo, int& total_V, int& total_O) {
+                       bool& estadoLuz, double tempo, int& total_V, int& total_O, bool& Referencia, int& framesSemPeca) {
 
     // Estados
     SetNextWindowPos(ImVec2(1180, 450), ImGuiCond_Once);
@@ -547,6 +548,7 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
         PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 1.0f, 0.2f, 1.0f));
         if (Button("START", ImVec2(130, 50))) {
             if (_estado == ESTEIRAOFF) {
+                Referencia = true;
                 EnviarComandoSerial('E');
                 EnviarComandoSerial('L');
                 _estado = SEMPECA;
@@ -854,7 +856,7 @@ int main() {
         tempoJanela = tempoAtual;
 
         // Captura a referência com câmera e iluminação ativas e esteira parada
-        if (Referencia && estadoCamera && estadoLuz && !estadoEsteira && !frame.empty()) {
+        if (Referencia && estadoCamera && estadoLuz && !frame.empty()) {
             frameReferencia = frame.clone();
             UpdateGLTexture(textureReferencia, frameReferencia);
             Referencia = false;
@@ -862,7 +864,7 @@ int main() {
 
         Visao(_estado, _estadoAnterior, estadoCamera, estadoLuz, estadoEsteira,
               frame, frameReferencia, frameDiff, frameThresh, frameMorph,
-              numContornos, total_V, total_O, framesSemPeca);
+              numContornos, total_V, total_O, framesSemPeca, Referencia);
 
         if (estadoCamera && !frame.empty()) {
             UpdateGLTexture(textureCamera, frame);
@@ -883,7 +885,7 @@ int main() {
         desenharInterface(_estado, _estadoAnterior, textureCamera, textureReferencia,
                           textureDiff, textureThresh, textureMorph, numContornos,
                           estadoEsteira, estadoCamera, estadoCameraAnterior,
-                          estadoLuz, tempoOperacao, total_V, total_O);
+                          estadoLuz, tempoOperacao, total_V, total_O, Referencia, framesSemPeca);
 
         Render();
 
