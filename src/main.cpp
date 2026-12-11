@@ -19,8 +19,8 @@
 
 #define BAUDRATE 9600
 #define kernelSize 6
-#define contraste 10
-#define tamMinimo 600
+#define contraste 1.6
+#define tamMinimo 100
 #define ruido 10
 #define Limiar 200
 #define tempoTela 1000
@@ -156,8 +156,6 @@ void TextoColoridoCentralizado(ImVec4 cor, const char* texto) {
 // Estados
 enum Estados {
     PREPARACAO,
-    CAMERAON,
-    LUZON,
     ESTEIRAOFF,
     SEMPECA,
     PECAIDENTIFICADA,
@@ -170,8 +168,6 @@ enum Estados {
 const char* status(Estados estado) {
     switch (estado) {
         case PREPARACAO:       return "PREPARACAO";
-        case CAMERAON:         return "CAMERAON";
-        case LUZON:            return "LUZON";
         case ESTEIRAOFF:       return "ESTEIRAOFF";
         case SEMPECA:          return "SEMPECA";
         case PECAIDENTIFICADA: return "PECAIDENTIFICADA";
@@ -211,7 +207,7 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
         // 3. Diferença Absoluta com ganho moderado (evita amplificar sombras dos gomos da esteira)
         cv::Mat diffRoi, threshRoi, morphRoi;
         cv::absdiff(grayRef, grayAtual, diffRoi);
-        cv::addWeighted(diffRoi, 1.6, diffRoi, 0, 0, diffRoi);
+        cv::addWeighted(diffRoi, contraste, diffRoi, 0, 0, diffRoi);
 
         // 4. Limiarização
         cv::threshold(diffRoi, threshRoi, Limiar, 255, cv::THRESH_BINARY);
@@ -368,18 +364,6 @@ void Visao(Estados& _estado, Estados& _estadoAnterior, bool& estadoCamera, bool&
             estadoEsteira = false;
             break;
 
-        case CAMERAON:
-            estadoCamera = true;
-            estadoLuz = false;
-            estadoEsteira = false;
-            break;
-
-        case LUZON:
-            estadoCamera = false;
-            estadoLuz = true;
-            estadoEsteira = false;
-            break;
-
         case ESTEIRAOFF:
             estadoCamera = true;
             estadoLuz = true;
@@ -451,8 +435,8 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
                        bool& estadoLuz, double tempo, int& total_V, int& total_O, bool& Referencia, int& framesSemPeca) {
 
     // Estados
-    SetNextWindowPos(ImVec2(1180, 450), ImGuiCond_Once);
-    SetNextWindowSize(ImVec2(150, 80), ImGuiCond_Once);
+    SetNextWindowPos(ImVec2(1180, 370), ImGuiCond_Once);
+    SetNextWindowSize(ImVec2(150, 70), ImGuiCond_Once);
     Begin("Estados:", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
     TextColored(ImVec4(0.0f, 1.0f, 1.0f, 1.0f), "%s", status(_estado));
     Separator();
@@ -460,7 +444,7 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     End();
 
     // Autores
-    SetNextWindowPos(ImVec2(1180, 150), ImGuiCond_Once);
+    SetNextWindowPos(ImVec2(1180, 230), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(150, 120), ImGuiCond_Once);
     Begin("Autores:", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
     Separator();
@@ -505,7 +489,7 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     // Debug do processamento de visão
     SetNextWindowPos(ImVec2(10, 550), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(780, 240), ImGuiCond_Once);
-    Begin("Debug do Processamento de Visao");
+    Begin("Debug do Processamento de Visao", NULL, ImGuiWindowFlags_NoMove);
 
     if (estadoEsteira && textDiff && textThresh && textMorph) {
         Text("Subtracao (AbsDiff)");
@@ -566,7 +550,7 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     // Botão de controle da câmera
     ImGuiWindowFlags flagsBotaoC = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
-    SetNextWindowPos(ImVec2(1180, 280), ImGuiCond_Once);
+    SetNextWindowPos(ImVec2(1180, 150), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(150, 80), ImGuiCond_Once);
     Begin("Interface de Controle da Câmera", NULL, flagsBotaoC);
     PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f);
@@ -576,10 +560,10 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
         if (Button("Câmera", ImVec2(130, 50))) {
             if (_estado == ESTEIRAOFF) {
                 _estadoAnterior = ESTEIRAOFF;
-                _estado = LUZON;
-            } else if (_estado == CAMERAON) {
-                _estadoAnterior = CAMERAON;
                 _estado = PREPARACAO;
+            } else if (_estado == PREPARACAO) {
+                _estadoAnterior = PREPARACAO;
+                _estado = ESTEIRAOFF;
             } else {
                 _estadoAnterior = _estado;
                 _estado = ERRO;
@@ -592,66 +576,16 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
         if (Button("Câmera", ImVec2(130, 50))) {
             if (_estado == PREPARACAO) {
                 _estadoAnterior = PREPARACAO;
-                _estado = CAMERAON;
-            } else if (_estado == LUZON) {
-                _estadoAnterior = LUZON;
                 _estado = ESTEIRAOFF;
             }
         }
         PopStyleColor(2);
     }
-    PopStyleVar(1);
-    End();
-
-    // Botão de controle da luz
-    ImGuiWindowFlags flagsBotaoL = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
-                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
-    SetNextWindowPos(ImVec2(1180, 360), ImGuiCond_Once);
-    SetNextWindowSize(ImVec2(150, 80), ImGuiCond_Once);
-    Begin("Interface de Controle da Luz", NULL, flagsBotaoL);
-    PushStyleVar(ImGuiStyleVar_FrameRounding, 25.0f);
-
-    if (estadoLuz == true) {
-        PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-        PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
-        PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 0.2f, 1.0f));
-
-        if (Button("Iluminação", ImVec2(130, 50))) {
-            EnviarComandoSerial('O');
-            if (_estado == ESTEIRAOFF) {
-                _estadoAnterior = ESTEIRAOFF;
-                _estado = CAMERAON;
-            } else if (_estado == LUZON) {
-                _estadoAnterior = LUZON;
-                _estado = PREPARACAO;
-            } else {
-                _estadoAnterior = _estado;
-                _estado = ERRO;
-            }
-        }
-        PopStyleColor(3);
-    } else {
-        PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-        PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.3f, 0.3f, 0.3f, 1.0f));
-
-        if (Button("Iluminação", ImVec2(130, 50))) {
-            EnviarComandoSerial('A');
-            if (_estado == PREPARACAO) {
-                _estadoAnterior = PREPARACAO;
-                _estado = LUZON;
-            } else if (_estado == CAMERAON) {
-                _estadoAnterior = CAMERAON;
-                _estado = ESTEIRAOFF;
-            }
-        }
-        PopStyleColor(2);
-    }
-
     PopStyleVar(1);
     End();
 
     // Referência
-    SetNextWindowPos(ImVec2(770, 380), ImGuiCond_Once);
+    SetNextWindowPos(ImVec2(770, 280), ImGuiCond_Once);
     SetNextWindowSize(ImVec2(400, 160), ImGuiCond_Once);
     Begin("Imagem de Referência", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
     if (estadoEsteira && textReferencia) {
@@ -692,15 +626,12 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
     End();
 
     // Contagem de objetos
-    SetNextWindowPos(ImVec2(770, 170), ImGuiCond_Once);
-    SetNextWindowSize(ImVec2(400, 200), ImGuiCond_Once);
+    SetNextWindowPos(ImVec2(770, 185), ImGuiCond_Once);
+    SetNextWindowSize(ImVec2(400, 70), ImGuiCond_Once);
     Begin("Contagem de objetos:", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
-    Text("Número de objetos detectados totais: %d", total_V + total_O);
     Text("Número de objetos detectados em frame: %d", numContornos);
     Separator();
-    Text("Número de objetos transparentes detectados: %d", total_V);
-    Text("Número de objetos opacos detectados: %d", total_O);
-    Separator();
+    Text("Total de descartes: %d", total_O);
     End();
 
     // Mensagem de erro
@@ -715,24 +646,6 @@ void desenharInterface(Estados& _estado, Estados& _estadoAnterior, GLuint textCa
             SetCursorPosX((GetWindowWidth() - 120) * 0.5f);
             if (Button("OK", ImVec2(120, 0))) {
                 _estado = PREPARACAO;
-                _estadoAnterior = ERRO;
-                CloseCurrentPopup();
-            }
-        } else if (_estadoAnterior == CAMERAON) {
-            TextoColoridoCentralizado(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "Para iniciar a esteira a iluminação deve estar ligada.");
-            Spacing();
-            SetCursorPosX((GetWindowWidth() - 120) * 0.5f);
-            if (Button("OK", ImVec2(120, 0))) {
-                _estado = CAMERAON;
-                _estadoAnterior = ERRO;
-                CloseCurrentPopup();
-            }
-        } else if (_estadoAnterior == LUZON) {
-            TextoColoridoCentralizado(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "Para iniciar a esteira a câmera deve estar ligada.");
-            Spacing();
-            SetCursorPosX((GetWindowWidth() - 120) * 0.5f);
-            if (Button("OK", ImVec2(120, 0))) {
-                _estado = LUZON;
                 _estadoAnterior = ERRO;
                 CloseCurrentPopup();
             }
@@ -904,3 +817,4 @@ int main() {
 
     return 0;
 }
+
