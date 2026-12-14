@@ -1,0 +1,100 @@
+
+#include <Servo.h>
+Servo bumpersaida;
+const int enPin=8; // Enable
+const int stepYPin = 3; //Y.STEP
+const int dirYPin = 6; // Y.DIR
+
+const int servPin = 11;
+
+const unsigned long intervalo = 8500;
+unsigned long tempoAtual = 0;
+
+bool esteira = false;
+bool servo = false;
+bool contando = false;
+char ent;
+
+void motorprincipal(){
+  digitalWrite(dirYPin, HIGH); // Enables the motor to move in a particular direction
+  digitalWrite(stepYPin, HIGH);
+  delayMicroseconds(125);
+  digitalWrite(stepYPin, LOW);
+  delayMicroseconds(125);
+}
+
+void processarComando(char cmd) {
+  switch (cmd) {
+    case 'E': // Liga esteira
+      esteira = true;
+      break;
+
+    case 'P': // Para esteira
+      esteira = false;
+      break;
+
+    case 'L': // Libera catraca
+      //digitalWrite(PINO_CATRACA, LOW);
+      break;
+
+    case 'T': // Trava catraca
+      //digitalWrite(PINO_CATRACA, HIGH);
+      break;
+
+    case 'A': // Acende iluminação (conforme botão Iluminação quando desligada)
+      //digitalWrite(PINO_LUZ, HIGH);
+      break;
+
+    case 'O': // Apaga iluminação (conforme botão Iluminação quando ligada)
+      //digitalWrite(PINO_LUZ, LOW);
+      break;
+
+    case 'V': // Vidro identificado
+      servo = false;
+      break;
+
+    case 'D': // Descarte identificado
+      servo = true;
+      break;
+
+    default:
+      // Ignora caracteres fora do protocolo (ex.: espaços ou lixo de linha)
+      break;
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(enPin, OUTPUT);
+  digitalWrite(enPin, LOW);
+  pinMode(stepYPin, OUTPUT);
+  pinMode(dirYPin, OUTPUT);
+  bumpersaida.attach(servPin, 500, 2500);
+ 
+  Serial.println(F("CNC Shield Initialized"));
+  digitalWrite(stepYPin, HIGH);
+  bumpersaida.write(0);
+}
+
+void loop() {
+  ent = (char)Serial.read();
+  processarComando(ent);
+  while(esteira){
+    motorprincipal();
+    ent = (char)Serial.read();
+    processarComando(ent);
+    if(servo && contando==false){
+      bumpersaida.write(40);
+      tempoAtual = millis();
+      contando=true;
+    }
+    if(contando){
+      if(millis()-tempoAtual >= intervalo){
+        servo = false;
+        bumpersaida.write(0);
+        contando = false;
+      }
+    }
+    
+  }
+}
